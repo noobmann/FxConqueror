@@ -920,6 +920,42 @@ router.post('/scheduled-messages/toggle', (req: Request, res: Response) => {
   schedule.enabled = !schedule.enabled; saveDb(db); res.json({ message: `Schedule ${schedule.enabled ? 'enabled' : 'paused'}.`, schedules: db.scheduledMessages });
 });
 
+router.post('/scheduled-messages/update', (req: Request, res: Response) => {
+  const { id, channelId, message, timeIST } = req.body;
+  if (!id || typeof id !== 'string' || typeof channelId !== 'string' || typeof message !== 'string' || !message.trim() || message.length > 2000 || !/^([01]\d|2[0-3]):[0-5]\d$/.test(timeIST || '')) {
+    return res.status(400).json({ error: 'Choose a channel, message, and valid IST time.' });
+  }
+  const db = getDb();
+  const schedule = (db.scheduledMessages || []).find(item => item.id === id);
+  if (!schedule) return res.status(404).json({ error: 'Schedule not found.' });
+
+  schedule.channelId = channelId;
+  schedule.message = message.trim();
+  schedule.timeIST = timeIST;
+  schedule.lastSentDate = undefined;
+  saveDb(db);
+  addLog(`Updated scheduled daily message for channel ID ${channelId} at ${timeIST} IST`, 'info');
+  res.json({ message: 'Daily schedule updated successfully.', schedules: db.scheduledMessages });
+});
+
+router.put('/scheduled-messages', (req: Request, res: Response) => {
+  const { id, channelId, message, timeIST } = req.body;
+  if (!id || typeof id !== 'string' || typeof channelId !== 'string' || typeof message !== 'string' || !message.trim() || message.length > 2000 || !/^([01]\d|2[0-3]):[0-5]\d$/.test(timeIST || '')) {
+    return res.status(400).json({ error: 'Choose a channel, message, and valid IST time.' });
+  }
+  const db = getDb();
+  const schedule = (db.scheduledMessages || []).find(item => item.id === id);
+  if (!schedule) return res.status(404).json({ error: 'Schedule not found.' });
+
+  schedule.channelId = channelId;
+  schedule.message = message.trim();
+  schedule.timeIST = timeIST;
+  schedule.lastSentDate = undefined;
+  saveDb(db);
+  addLog(`Updated scheduled daily message for channel ID ${channelId} at ${timeIST} IST`, 'info');
+  res.json({ message: 'Daily schedule updated successfully.', schedules: db.scheduledMessages });
+});
+
 router.post('/scheduled-messages/delete', (req: Request, res: Response) => {
   const db = getDb(); const before = (db.scheduledMessages || []).length;
   db.scheduledMessages = (db.scheduledMessages || []).filter(item => item.id !== req.body.id);

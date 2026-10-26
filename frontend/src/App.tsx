@@ -480,6 +480,7 @@ const App: React.FC = () => {
   const [scheduleChannelId, setScheduleChannelId] = useState<string>('');
   const [scheduleMessage, setScheduleMessage] = useState<string>('');
   const [scheduleTimeIST, setScheduleTimeIST] = useState<string>('09:00');
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
 
   // Tab 6: Custom Triggers States
   const [triggers, setTriggers] = useState<Trigger[]>([]);
@@ -1318,12 +1319,58 @@ const App: React.FC = () => {
     }
   };
 
-  const saveSchedule = async () => {
-    const data = await runRoleAction('/scheduled-messages', { channelId: scheduleChannelId, message: scheduleMessage, timeIST: scheduleTimeIST });
-    if (data?.schedules) { setScheduledMessages(data.schedules); setScheduleMessage(''); }
+  const startEditSchedule = (schedule: ScheduledMessage) => {
+    setEditingScheduleId(schedule.id);
+    setScheduleChannelId(schedule.channelId);
+    setScheduleTimeIST(schedule.timeIST);
+    setScheduleMessage(schedule.message);
+    document.getElementById('schedule-form-panel')?.scrollIntoView({ behavior: 'smooth' });
   };
+
+  const cancelEditSchedule = () => {
+    setEditingScheduleId(null);
+    setScheduleChannelId('');
+    setScheduleMessage('');
+    setScheduleTimeIST('09:00');
+  };
+
+  const saveSchedule = async () => {
+    if (editingScheduleId) {
+      const data = await runRoleAction('/scheduled-messages/update', {
+        id: editingScheduleId,
+        channelId: scheduleChannelId,
+        message: scheduleMessage,
+        timeIST: scheduleTimeIST
+      }, 'Daily schedule updated successfully!');
+      if (data?.schedules) {
+        setScheduledMessages(data.schedules);
+        setEditingScheduleId(null);
+        setScheduleMessage('');
+        setScheduleChannelId('');
+        setScheduleTimeIST('09:00');
+      }
+    } else {
+      const data = await runRoleAction('/scheduled-messages', {
+        channelId: scheduleChannelId,
+        message: scheduleMessage,
+        timeIST: scheduleTimeIST
+      }, 'Daily IST message scheduled.');
+      if (data?.schedules) {
+        setScheduledMessages(data.schedules);
+        setScheduleMessage('');
+        setScheduleChannelId('');
+      }
+    }
+  };
+
   const updateSchedule = async (url: string, id: string) => {
-    const data = await runRoleAction(url, { id }); if (data?.schedules) setScheduledMessages(data.schedules);
+    const data = await runRoleAction(url, { id });
+    if (data?.schedules) {
+      setScheduledMessages(data.schedules);
+      if (editingScheduleId === id && url.includes('delete')) {
+        cancelEditSchedule();
+      }
+    }
   };
 
   // Tab 7: AI Hub Actions (Sorting & Organizing)
@@ -2634,20 +2681,130 @@ const App: React.FC = () => {
 
           {activeTab === 'schedule' && (
             <div className="grid-2" style={{ gridTemplateColumns: '1fr 1.4fr' }}>
-              <div className="glass-panel">
-                <h2 style={{ marginBottom: '6px' }}>Daily Scheduled Message</h2>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: '16px' }}>Messages send daily in India Standard Time (IST).</p>
-                <div className="form-group"><label>Text channel</label><select className="form-select" value={scheduleChannelId} onChange={e => setScheduleChannelId(e.target.value)}><option value="">-- Select channel --</option>{channels.filter(channel => channel.type !== 2).map(channel => <option key={channel.id} value={channel.id}>#{channel.name}</option>)}</select></div>
-                <div className="form-group"><label>Time (IST)</label><input type="time" className="form-input" value={scheduleTimeIST} onChange={e => setScheduleTimeIST(e.target.value)} /></div>
-                <div className="form-group"><label>Message</label><textarea className="form-textarea" value={scheduleMessage} onChange={e => setScheduleMessage(e.target.value)} placeholder="Good morning traders. Market update will be posted soon." /></div>
-                <button className="btn" disabled={roleLoading || !scheduleChannelId || !scheduleMessage.trim()} onClick={saveSchedule}>Schedule daily message</button>
+              <div className="glass-panel" id="schedule-form-panel">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <h2 style={{ margin: 0 }}>{editingScheduleId ? '✏️ Edit Scheduled Message' : 'Daily Scheduled Message'}</h2>
+                  {editingScheduleId && (
+                    <span className="pill cyan">Editing</span>
+                  )}
+                </div>
+                <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: '16px' }}>
+                  {editingScheduleId ? 'Modify the channel, time, or message content, then save your changes.' : 'Messages send daily in India Standard Time (IST).'}
+                </p>
+                <div className="form-group">
+                  <label>Text channel</label>
+                  <select className="form-select" value={scheduleChannelId} onChange={e => setScheduleChannelId(e.target.value)}>
+                    <option value="">-- Select channel --</option>
+                    {channels.filter(channel => channel.type !== 2).map(channel => (
+                      <option key={channel.id} value={channel.id}>#{channel.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label>Time (IST)</label>
+                  <input type="time" className="form-input" value={scheduleTimeIST} onChange={e => setScheduleTimeIST(e.target.value)} />
+                </div>
+                <div className="form-group">
+                  <label>Message</label>
+                  <textarea
+                    className="form-textarea"
+                    rows={4}
+                    value={scheduleMessage}
+                    onChange={e => setScheduleMessage(e.target.value)}
+                    placeholder="Good morning traders. Market update will be posted soon."
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: '10px' }}>
+                  <button
+                    className="btn btn-primary"
+                    disabled={roleLoading || !scheduleChannelId || !scheduleMessage.trim()}
+                    onClick={saveSchedule}
+                  >
+                    {editingScheduleId ? '💾 Save Changes' : 'Schedule daily message'}
+                  </button>
+                  {editingScheduleId && (
+                    <button
+                      className="btn btn-secondary"
+                      disabled={roleLoading}
+                      onClick={cancelEditSchedule}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="glass-panel">
                 <h3 style={{ marginBottom: '14px' }}>Active schedules</h3>
-                {scheduledMessages.length === 0 ? <div className="empty-state">No daily messages scheduled yet.</div> : scheduledMessages.map(schedule => {
-                  const channelName = channels.find(channel => channel.id === schedule.channelId)?.name || 'Unknown channel';
-                  return <div key={schedule.id} style={{ padding: '13px 0', borderBottom: '1px solid var(--panel-border)' }}><div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}><strong>#{channelName} · {schedule.timeIST} IST</strong><span className={`pill ${schedule.enabled ? 'green' : 'red'}`}>{schedule.enabled ? 'Active' : 'Paused'}</span></div><p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', margin: '7px 0 10px', whiteSpace: 'pre-wrap' }}>{schedule.message}</p><div style={{ display: 'flex', gap: '8px' }}><button className="btn btn-secondary" disabled={roleLoading} onClick={() => updateSchedule('/scheduled-messages/toggle', schedule.id)}>{schedule.enabled ? 'Pause' : 'Enable'}</button><button className="btn btn-danger" disabled={roleLoading} onClick={() => { if (window.confirm('Delete this daily schedule?')) updateSchedule('/scheduled-messages/delete', schedule.id); }}>Delete</button></div></div>;
-                })}
+                {scheduledMessages.length === 0 ? (
+                  <div className="empty-state">No daily messages scheduled yet.</div>
+                ) : (
+                  scheduledMessages.map(schedule => {
+                    const channelName = channels.find(channel => channel.id === schedule.channelId)?.name || 'Unknown channel';
+                    const isEditing = editingScheduleId === schedule.id;
+                    return (
+                      <div
+                        key={schedule.id}
+                        style={{
+                          padding: '13px 12px',
+                          marginBottom: '10px',
+                          borderRadius: '8px',
+                          border: isEditing ? '1px solid var(--accent-blue, #3b82f6)' : '1px solid var(--panel-border)',
+                          background: isEditing ? 'rgba(59, 130, 246, 0.05)' : 'transparent',
+                          transition: 'all 0.2s ease'
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px', alignItems: 'center' }}>
+                          <strong>#{channelName} · {schedule.timeIST} IST</strong>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                            {isEditing && <span className="pill cyan">Editing</span>}
+                            <span className={`pill ${schedule.enabled ? 'green' : 'red'}`}>
+                              {schedule.enabled ? 'Active' : 'Paused'}
+                            </span>
+                          </div>
+                        </div>
+                        <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', margin: '7px 0 10px', whiteSpace: 'pre-wrap' }}>
+                          {schedule.message}
+                        </p>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                          <button
+                            className={`btn ${isEditing ? 'btn-primary' : 'btn-secondary'}`}
+                            style={{ padding: '6px 12px', fontSize: '0.85rem' }}
+                            disabled={roleLoading}
+                            onClick={() => {
+                              if (isEditing) {
+                                cancelEditSchedule();
+                              } else {
+                                startEditSchedule(schedule);
+                              }
+                            }}
+                          >
+                            {isEditing ? 'Close' : 'Edit'}
+                          </button>
+                          <button
+                            className="btn btn-secondary"
+                            style={{ padding: '6px 12px', fontSize: '0.85rem' }}
+                            disabled={roleLoading}
+                            onClick={() => updateSchedule('/scheduled-messages/toggle', schedule.id)}
+                          >
+                            {schedule.enabled ? 'Pause' : 'Enable'}
+                          </button>
+                          <button
+                            className="btn btn-danger"
+                            style={{ padding: '6px 12px', fontSize: '0.85rem' }}
+                            disabled={roleLoading}
+                            onClick={() => {
+                              if (window.confirm('Delete this daily schedule?')) {
+                                updateSchedule('/scheduled-messages/delete', schedule.id);
+                              }
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
               </div>
             </div>
           )}
