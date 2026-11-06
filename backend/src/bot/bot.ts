@@ -821,6 +821,27 @@ client.on('messageCreate', async (message) => {
         return;
       }
     }
+
+    // D. Mass Mentions / Tag Spam Blocker
+    if (db.autoMod?.blockMassMentions) {
+      const mentionCount = message.mentions.users.size + message.mentions.roles.size + (message.mentions.everyone ? 1 : 0);
+      const limit = db.autoMod.maxMentionsLimit || 3;
+      if (mentionCount > limit) {
+        try {
+          await message.delete();
+          addLog(`Deleted mass mention from ${message.author.tag} (${mentionCount} tags, limit: ${limit})`, 'warn');
+          
+          const warning = await message.channel.send(`⚠️ <@${userId}>, mass mentions / tag spam allowed nahi hai! (${mentionCount} tags detected, max limit: ${limit})`);
+          setTimeout(() => warning.delete().catch(() => {}), 5000);
+
+          // Add warning record
+          addWarningToDb(userId, `Mass mention spam (${mentionCount} tags, Auto-Mod)`);
+        } catch (err: any) {
+          addLog(`Mass mention blocker error: ${err.message}`, 'error');
+        }
+        return;
+      }
+    }
   }
 
   // 3. Optional: Chat-based Rank command

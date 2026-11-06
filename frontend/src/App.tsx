@@ -60,6 +60,22 @@ interface AutoModSettings {
   badWordsList: string[];
   blockLinks: boolean;
   blockCaps: boolean;
+  blockMassMentions?: boolean;
+  maxMentionsLimit?: number;
+}
+
+interface MentionRole {
+  id: string;
+  name: string;
+  color: string;
+  position: number;
+  memberCount: number;
+  isEveryone: boolean;
+  isAdmin: boolean;
+  canMentionEveryone: boolean;
+  isMentionable: boolean;
+  canBotEdit: boolean;
+  isProtected: boolean;
 }
 
 interface WarningRecord {
@@ -414,7 +430,19 @@ const App: React.FC = () => {
   const [scheduledMessages, setScheduledMessages] = useState<ScheduledMessage[]>([]);
 
   // Roles Tab Sub-Navigation
-  const [rolesSubTab, setRolesSubTab] = useState<'editor' | 'buttons' | 'channelAccess' | 'aiArranger'>('editor');
+  const [rolesSubTab, setRolesSubTab] = useState<'editor' | 'buttons' | 'channelAccess' | 'aiArranger' | 'mentionPerms'>('editor');
+
+  // Mention & Tag Permissions States
+  const [mentionRoles, setMentionRoles] = useState<MentionRole[]>([]);
+  const [loadingMentionRoles, setLoadingMentionRoles] = useState<boolean>(false);
+  const [mentionSearch, setMentionSearch] = useState<string>('');
+  const [mentionFilter, setMentionFilter] = useState<'all' | 'canTag' | 'cannotTag' | 'mentionable' | 'highRisk'>('all');
+  const [botCanManageRoles, setBotCanManageRoles] = useState<boolean>(true);
+  const [mentionActionLoading, setMentionActionLoading] = useState<string | null>(null);
+
+  // AutoMod Mass Mention States
+  const [blockMassMentions, setBlockMassMentions] = useState<boolean>(false);
+  const [maxMentionsLimit, setMaxMentionsLimit] = useState<number>(3);
 
   // AI Role Arranger States
   const [aiRoleLoading, setAiRoleLoading] = useState<boolean>(false);
@@ -637,6 +665,8 @@ const App: React.FC = () => {
       setBadWordsList(statusData.settings.autoMod?.badWordsList || []);
       setBlockLinks(statusData.settings.autoMod?.blockLinks || false);
       setBlockCaps(statusData.settings.autoMod?.blockCaps || false);
+      setBlockMassMentions(statusData.settings.autoMod?.blockMassMentions || false);
+      setMaxMentionsLimit(statusData.settings.autoMod?.maxMentionsLimit || 3);
 
       if (statusData.settings.verificationSettings) {
         setVerifyEnabled(statusData.settings.verificationSettings.enabled || false);
@@ -944,21 +974,140 @@ const App: React.FC = () => {
     const updated = [...badWordsList, word];
     setBadWordsList(updated);
     setNewBadWord('');
-    handleSave(`${API_BASE}/settings/automod`, { badWordsEnabled, badWordsList: updated, blockLinks, blockCaps }, 'Bad word added!');
+    handleSave(`${API_BASE}/settings/automod`, { badWordsEnabled, badWordsList: updated, blockLinks, blockCaps, blockMassMentions, maxMentionsLimit }, 'Bad word added!');
   };
 
   const handleRemoveBadWord = (word: string) => {
     const updated = badWordsList.filter(w => w !== word);
     setBadWordsList(updated);
-    handleSave(`${API_BASE}/settings/automod`, { badWordsEnabled, badWordsList: updated, blockLinks, blockCaps }, 'Bad word removed!');
+    handleSave(`${API_BASE}/settings/automod`, { badWordsEnabled, badWordsList: updated, blockLinks, blockCaps, blockMassMentions, maxMentionsLimit }, 'Bad word removed!');
   };
 
   const saveAutoModConfigs = () => {
     handleSave(
       `${API_BASE}/settings/automod`,
-      { badWordsEnabled, badWordsList, blockLinks, blockCaps },
+      { badWordsEnabled, badWordsList, blockLinks, blockCaps, blockMassMentions, maxMentionsLimit },
       'Auto-moderator settings saved successfully!'
     );
+  };
+
+  // Helper toast notification
+  const showToast = (msg: string, type: 'success' | 'error' = 'success') => {
+    setSaveStatus({ type, msg });
+    setTimeout(() => setSaveStatus({ type: null, msg: null }), 4000);
+  };
+
+  // Mention & Tag Permissions Handlers
+  const fetchMentionRoles = async () => {
+    setLoadingMentionRoles(true);
+    try {
+      const res = await fetchAuth(`${API_BASE}/guild/roles/mention-permissions`);
+      if (res.ok) {
+        const data = await res.json();
+        setMentionRoles(data.roles || []);
+        setBotCanManageRoles(data.botCanManageRoles ?? true);
+      } else {
+        const err = await res.json();
+        showToast(err.error || 'Failed to load mention permissions', 'error');
+      }
+    } catch (err: any) {
+      console.error('Error fetching mention permissions:', err);
+    } finally {
+      setLoadingMentionRoles(false);
+    }
+  };
+
+  const handleToggleMentionEveryone = async (role: MentionRole) => {
+    if (!role.canBotEdit && !role.isEveryone) {
+      showToast(`Bot cannot modify "${role.name}" (role is higher than the bot in Discord hierarchy).`, 'error');
+      return;
+    }
+    const newVal = !role.canMentionEveryone;
+    setMentionActionLoading(`everyone-${role.id}`);
+
+    // Optimistic update
+    setMentionRoles(prev => prev.map(r => r.id === role.id ? { ...r, canMentionEveryone: newVal } : r));
+
+    try {
+      const res = await fetchAuth(`${API_BASE}/roles/mention-permissions/toggle-mention-everyone`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roleId: role.id, enabled: newVal })
+      });
+      if (res.ok) {
+        showToast(`@everyone tag permission for "${role.name}" set to ${newVal ? 'ALLOWED' : 'REVOKED'}!`, newVal ? 'error' : 'success');
+      } else {
+        const err = await res.json();
+        setMentionRoles(prev => prev.map(r => r.id === role.id ? { ...r, canMentionEveryone: !newVal } : r));
+        showToast(err.error || 'Failed to update mention permission', 'error');
+      }
+    } catch (err: any) {
+      setMentionRoles(prev => prev.map(r => r.id === role.id ? { ...r, canMentionEveryone: !newVal } : r));
+      showToast(err.message || 'Error updating mention permission', 'error');
+    } finally {
+      setMentionActionLoading(null);
+    }
+  };
+
+  const handleToggleMentionable = async (role: MentionRole) => {
+    if (role.isEveryone) {
+      showToast('@everyone role mentionability is controlled by Mention Everyone permission.', 'error');
+      return;
+    }
+    if (!role.canBotEdit) {
+      showToast(`Bot cannot modify "${role.name}" (role is higher than the bot in Discord hierarchy).`, 'error');
+      return;
+    }
+    const newVal = !role.isMentionable;
+    setMentionActionLoading(`mentionable-${role.id}`);
+
+    // Optimistic update
+    setMentionRoles(prev => prev.map(r => r.id === role.id ? { ...r, isMentionable: newVal } : r));
+
+    try {
+      const res = await fetchAuth(`${API_BASE}/roles/mention-permissions/toggle-mentionable`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roleId: role.id, mentionable: newVal })
+      });
+      if (res.ok) {
+        showToast(`"${role.name}" is now ${newVal ? 'MENTIONABLE by everyone' : 'RESTRICTED (staff only)'}!`, 'success');
+      } else {
+        const err = await res.json();
+        setMentionRoles(prev => prev.map(r => r.id === role.id ? { ...r, isMentionable: !newVal } : r));
+        showToast(err.error || 'Failed to update role mentionability', 'error');
+      }
+    } catch (err: any) {
+      setMentionRoles(prev => prev.map(r => r.id === role.id ? { ...r, isMentionable: !newVal } : r));
+      showToast(err.message || 'Error updating role mentionability', 'error');
+    } finally {
+      setMentionActionLoading(null);
+    }
+  };
+
+  const handleMentionLockdown = async () => {
+    const confirm = window.confirm('⚠️ Kya aap sach me sabhi non-admin roles (including @everyone) se @everyone & @here tag karne ka permission band karna chahte hain?');
+    if (!confirm) return;
+
+    setMentionActionLoading('lockdown');
+    try {
+      const res = await fetchAuth(`${API_BASE}/roles/mention-permissions/lockdown`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        showToast(`🔒 Safe mode complete! ${data.modifiedCount} roles se @everyone mention permission revoke ho gaya!`, 'success');
+        fetchMentionRoles();
+      } else {
+        const err = await res.json();
+        showToast(err.error || 'Lockdown failed', 'error');
+      }
+    } catch (err: any) {
+      showToast(err.message || 'Lockdown request failed', 'error');
+    } finally {
+      setMentionActionLoading(null);
+    }
   };
 
   // Tab 6: Custom Triggers
@@ -2847,6 +2996,22 @@ const App: React.FC = () => {
                 >
                   🔒 Channel Access
                 </button>
+                <button
+                  className={`btn ${rolesSubTab === 'mentionPerms' ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => {
+                    setRolesSubTab('mentionPerms');
+                    fetchMentionRoles();
+                  }}
+                  style={{
+                    borderRadius: '8px',
+                    padding: '8px 16px',
+                    background: rolesSubTab === 'mentionPerms' ? 'linear-gradient(135deg, #f59e0b, #ef4444)' : undefined,
+                    border: rolesSubTab === 'mentionPerms' ? 'none' : undefined,
+                    fontWeight: 600
+                  }}
+                >
+                  📢 Tag & Mention Perms
+                </button>
               </div>
 
               {rolesSubTab === 'editor' && (
@@ -4416,6 +4581,354 @@ const App: React.FC = () => {
                   )}
                 </div>
               )}
+
+              {rolesSubTab === 'mentionPerms' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                  {/* Top Header Card */}
+                  <div className="glass-panel">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '15px', marginBottom: '1.2rem', borderBottom: '1px solid var(--panel-border)', paddingBottom: '12px' }}>
+                      <div>
+                        <h2 style={{ margin: '0 0 6px 0', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                          📢 Tag &amp; Mention Permissions Manager
+                        </h2>
+                        <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.85rem', maxWidth: '750px' }}>
+                          Yahan se aap easily dekh aur control kar sakte hain ki kaunse roles ko <strong>@everyone</strong> ya <strong>@here</strong> tag karne ka permission hai, aur kaunse roles ko aam members ping kar sakte hain. Unauthorized pings aur server-wide spam ko yahin se 1 click me secure karein.
+                        </p>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                        <button
+                          className="btn btn-secondary"
+                          onClick={fetchMentionRoles}
+                          disabled={loadingMentionRoles}
+                          style={{ borderRadius: '8px', padding: '8px 16px', display: 'flex', alignItems: 'center', gap: '6px' }}
+                        >
+                          🔄 {loadingMentionRoles ? 'Refreshing...' : 'Refresh Roles'}
+                        </button>
+                        <button
+                          className="btn btn-danger"
+                          onClick={handleMentionLockdown}
+                          disabled={mentionActionLoading === 'lockdown'}
+                          style={{
+                            borderRadius: '8px',
+                            padding: '8px 16px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            background: 'linear-gradient(135deg, #ef4444, #b91c1c)',
+                            color: '#fff',
+                            fontWeight: 600,
+                            border: 'none'
+                          }}
+                        >
+                          🔒 {mentionActionLoading === 'lockdown' ? 'Applying...' : 'Lockdown @everyone Tags'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {!botCanManageRoles && (
+                      <div style={{ padding: '12px 16px', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <span style={{ fontSize: '1.2rem' }}>⚠️</span>
+                        <div style={{ fontSize: '0.85rem', color: '#f87171' }}>
+                          <strong>Bot Permission Alert:</strong> Bot ke paas Discord me <code>Manage Roles</code> permission nahi hai. Permission toggles chalane ke liye Discord Server Settings &gt; Roles me jakar bot ke role ko <code>Manage Roles</code> permission dein aur bot ke role ko un roles ke upar rakhein jinhe modify karna hai.
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Stat Metrics Grid */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '15px' }}>
+                      <div style={{ padding: '14px', borderRadius: '8px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--panel-border)' }}>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase', fontWeight: 600, marginBottom: '6px' }}>
+                          Total Roles
+                        </div>
+                        <div style={{ fontSize: '1.6rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                          {mentionRoles.length}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                          Server ke total roles
+                        </div>
+                      </div>
+
+                      <div style={{
+                        padding: '14px',
+                        borderRadius: '8px',
+                        background: mentionRoles.some(r => r.canMentionEveryone && !r.isAdmin) ? 'rgba(239, 68, 68, 0.08)' : 'rgba(255,255,255,0.02)',
+                        border: mentionRoles.some(r => r.canMentionEveryone && !r.isAdmin) ? '1px solid rgba(239, 68, 68, 0.3)' : '1px solid var(--panel-border)'
+                      }}>
+                        <div style={{ fontSize: '0.75rem', color: mentionRoles.some(r => r.canMentionEveryone && !r.isAdmin) ? '#ef4444' : 'var(--text-secondary)', textTransform: 'uppercase', fontWeight: 600, marginBottom: '6px' }}>
+                          Can Tag @everyone
+                        </div>
+                        <div style={{ fontSize: '1.6rem', fontWeight: 700, color: mentionRoles.some(r => r.canMentionEveryone && !r.isAdmin) ? '#ef4444' : 'var(--text-primary)' }}>
+                          {mentionRoles.filter(r => r.canMentionEveryone || r.isAdmin).length}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: mentionRoles.some(r => r.canMentionEveryone && !r.isAdmin) ? '#f87171' : 'var(--text-secondary)', marginTop: '4px' }}>
+                          {mentionRoles.filter(r => r.canMentionEveryone && !r.isAdmin).length > 0
+                            ? `⚠️ ${mentionRoles.filter(r => r.canMentionEveryone && !r.isAdmin).length} non-admin roles can ping!`
+                            : 'Protected (only admins)'}
+                        </div>
+                      </div>
+
+                      <div style={{ padding: '14px', borderRadius: '8px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--panel-border)' }}>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase', fontWeight: 600, marginBottom: '6px' }}>
+                          Administrators
+                        </div>
+                        <div style={{ fontSize: '1.6rem', fontWeight: 700, color: '#38bdf8' }}>
+                          {mentionRoles.filter(r => r.isAdmin).length}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                          Full server admin access
+                        </div>
+                      </div>
+
+                      <div style={{ padding: '14px', borderRadius: '8px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--panel-border)' }}>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase', fontWeight: 600, marginBottom: '6px' }}>
+                          Mentionable Roles
+                        </div>
+                        <div style={{ fontSize: '1.6rem', fontWeight: 700, color: '#10b981' }}>
+                          {mentionRoles.filter(r => r.isMentionable).length}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                          Koi bhi aam member tag kar sakta hai
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Filter & Search Bar */}
+                  <div className="glass-panel" style={{ padding: '16px 20px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginRight: '4px', fontWeight: 600 }}>Filter:</span>
+                        {[
+                          { id: 'all', label: 'All Roles' },
+                          { id: 'highRisk', label: '⚠️ High Risk (Tag Perms)' },
+                          { id: 'canTag', label: 'Can Tag @everyone' },
+                          { id: 'cannotTag', label: '🔒 Blocked from Tagging' },
+                          { id: 'mentionable', label: '🔔 Mentionable by Anyone' }
+                        ].map(f => (
+                          <button
+                            key={f.id}
+                            className={`btn ${mentionFilter === f.id ? 'btn-primary' : 'btn-secondary'}`}
+                            onClick={() => setMentionFilter(f.id as any)}
+                            style={{
+                              fontSize: '0.8rem',
+                              padding: '5px 12px',
+                              borderRadius: '6px',
+                              background: mentionFilter === f.id && f.id === 'highRisk' ? 'rgba(239, 68, 68, 0.9)' : undefined
+                            }}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div style={{ minWidth: '240px', flex: '1', maxWidth: '340px' }}>
+                        <input
+                          type="text"
+                          className="form-input"
+                          style={{ padding: '8px 12px', fontSize: '0.85rem' }}
+                          placeholder="Search role by name..."
+                          value={mentionSearch}
+                          onChange={e => setMentionSearch(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Roles Table */}
+                  <div className="glass-panel" style={{ padding: '0px', overflow: 'hidden' }}>
+                    {loadingMentionRoles && mentionRoles.length === 0 ? (
+                      <div style={{ padding: '40px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                        <div style={{ fontSize: '1.5rem', marginBottom: '8px' }}>🔄</div>
+                        Discord server roles &amp; permissions fetch ho rahe hain...
+                      </div>
+                    ) : (
+                      <div style={{ overflowX: 'auto' }}>
+                        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.875rem' }}>
+                          <thead>
+                            <tr style={{ background: 'rgba(0,0,0,0.06)', borderBottom: '1px solid var(--panel-border)' }}>
+                              <th style={{ padding: '14px 18px', fontWeight: 600 }}>Role</th>
+                              <th style={{ padding: '14px 18px', fontWeight: 600 }}>Members</th>
+                              <th style={{ padding: '14px 18px', fontWeight: 600, minWidth: '220px' }}>Can Tag @everyone / @here</th>
+                              <th style={{ padding: '14px 18px', fontWeight: 600, minWidth: '220px' }}>Role is Mentionable</th>
+                              <th style={{ padding: '14px 18px', fontWeight: 600, textAlign: 'right' }}>Security Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(() => {
+                              const filtered = mentionRoles.filter(role => {
+                                if (mentionSearch.trim()) {
+                                  const q = mentionSearch.toLowerCase().trim();
+                                  if (!role.name.toLowerCase().includes(q)) return false;
+                                }
+                                if (mentionFilter === 'canTag') return role.canMentionEveryone || role.isAdmin;
+                                if (mentionFilter === 'cannotTag') return !role.canMentionEveryone && !role.isAdmin;
+                                if (mentionFilter === 'mentionable') return role.isMentionable;
+                                if (mentionFilter === 'highRisk') return role.canMentionEveryone && !role.isAdmin;
+                                return true;
+                              });
+
+                              if (filtered.length === 0) {
+                                return (
+                                  <tr>
+                                    <td colSpan={5} style={{ padding: '30px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                                      No roles match this search/filter.
+                                    </td>
+                                  </tr>
+                                );
+                              }
+
+                              return filtered.map(role => {
+                                const isActionLoading = mentionActionLoading === `everyone-${role.id}` || mentionActionLoading === `mentionable-${role.id}`;
+                                const isHighRisk = role.canMentionEveryone && !role.isAdmin;
+
+                                return (
+                                  <tr
+                                    key={role.id}
+                                    style={{
+                                      borderBottom: '1px solid var(--panel-border)',
+                                      background: isHighRisk ? 'rgba(239, 68, 68, 0.03)' : undefined,
+                                      transition: 'background 0.2s'
+                                    }}
+                                  >
+                                    {/* Role Identity */}
+                                    <td style={{ padding: '14px 18px' }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                        <div
+                                          style={{
+                                            width: '12px',
+                                            height: '12px',
+                                            borderRadius: '50%',
+                                            background: role.color === '#000000' || !role.color ? '#99aab5' : role.color,
+                                            boxShadow: `0 0 8px ${role.color === '#000000' || !role.color ? '#99aab5' : role.color}40`,
+                                            flexShrink: 0
+                                          }}
+                                        />
+                                        <div>
+                                          <div style={{ fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                            {role.name}
+                                            {role.isEveryone && (
+                                              <span style={{ fontSize: '0.65rem', padding: '1px 6px', borderRadius: '4px', background: 'rgba(255,255,255,0.08)', color: 'var(--text-secondary)' }}>
+                                                Default
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                                            Rank #{role.position} • ID: {role.id}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </td>
+
+                                    {/* Member Count */}
+                                    <td style={{ padding: '14px 18px', color: 'var(--text-secondary)' }}>
+                                      👥 {role.memberCount}
+                                    </td>
+
+                                    {/* Can Tag @everyone / @here */}
+                                    <td style={{ padding: '14px 18px' }}>
+                                      {role.isAdmin ? (
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#38bdf8', fontSize: '0.8rem', fontWeight: 600 }}>
+                                          <span>🛡️ Admin Override</span>
+                                          <span style={{ fontSize: '0.7rem', opacity: 0.8 }}>(Always Allowed)</span>
+                                        </div>
+                                      ) : !role.canBotEdit && !role.isEveryone ? (
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
+                                          <span>🔒 Role Above Bot</span>
+                                          <span style={{ fontSize: '0.7rem', color: role.canMentionEveryone ? '#ef4444' : '#10b981' }}>
+                                            ({role.canMentionEveryone ? 'Allowed' : 'Blocked'})
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                          <label className="switch" style={{ margin: 0, opacity: isActionLoading ? 0.5 : 1 }}>
+                                            <input
+                                              type="checkbox"
+                                              checked={role.canMentionEveryone}
+                                              disabled={isActionLoading}
+                                              onChange={() => handleToggleMentionEveryone(role)}
+                                            />
+                                            <span className="slider"></span>
+                                          </label>
+                                          <span
+                                            style={{
+                                              fontSize: '0.8rem',
+                                              fontWeight: 600,
+                                              color: role.canMentionEveryone ? '#ef4444' : 'var(--text-secondary)'
+                                            }}
+                                          >
+                                            {role.canMentionEveryone ? '⚠️ Allowed (Can Tag All)' : 'Blocked (Safe)'}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </td>
+
+                                    {/* Role is Mentionable */}
+                                    <td style={{ padding: '14px 18px' }}>
+                                      {role.isEveryone ? (
+                                        <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                                          — Controlled by Mention Perm
+                                        </span>
+                                      ) : !role.canBotEdit ? (
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
+                                          <span>🔒 Role Above Bot</span>
+                                          <span style={{ fontSize: '0.7rem' }}>({role.isMentionable ? 'Mentionable' : 'Hidden'})</span>
+                                        </div>
+                                      ) : (
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                          <label className="switch" style={{ margin: 0, opacity: isActionLoading ? 0.5 : 1 }}>
+                                            <input
+                                              type="checkbox"
+                                              checked={role.isMentionable}
+                                              disabled={isActionLoading}
+                                              onChange={() => handleToggleMentionable(role)}
+                                            />
+                                            <span className="slider"></span>
+                                          </label>
+                                          <span
+                                            style={{
+                                              fontSize: '0.8rem',
+                                              fontWeight: 600,
+                                              color: role.isMentionable ? '#10b981' : 'var(--text-secondary)'
+                                            }}
+                                          >
+                                            {role.isMentionable ? '🔔 Anyone can ping' : '🔒 Staff only'}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </td>
+
+                                    {/* Risk Status */}
+                                    <td style={{ padding: '14px 18px', textAlign: 'right' }}>
+                                      {role.isAdmin ? (
+                                        <span style={{ padding: '3px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600, background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8' }}>
+                                          🛡️ Admin
+                                        </span>
+                                      ) : isHighRisk ? (
+                                        <span style={{ padding: '3px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600, background: 'rgba(239, 68, 68, 0.15)', color: '#ef4444' }}>
+                                          🔴 High Risk
+                                        </span>
+                                      ) : role.isMentionable ? (
+                                        <span style={{ padding: '3px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600, background: 'rgba(245, 158, 11, 0.15)', color: '#f59e0b' }}>
+                                          🔔 Pingable
+                                        </span>
+                                      ) : (
+                                        <span style={{ padding: '3px 8px', borderRadius: '4px', fontSize: '0.75rem', fontWeight: 600, background: 'rgba(16, 185, 129, 0.15)', color: '#10b981' }}>
+                                          🟢 Safe
+                                        </span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              });
+                            })()}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -4463,6 +4976,37 @@ const App: React.FC = () => {
                       <span className="slider"></span>
                     </label>
                   </div>
+
+                  <div className="toggle-wrapper">
+                    <div className="toggle-label-desc">
+                      <h4>📢 Anti-Mass Mention Shield</h4>
+                      <p>Deletes messages that spam tags/mentions (users, roles, @everyone) to stop ping abuse.</p>
+                    </div>
+                    <label className="switch">
+                      <input type="checkbox" checked={blockMassMentions} onChange={(e) => setBlockMassMentions(e.target.checked)} />
+                      <span className="slider"></span>
+                    </label>
+                  </div>
+
+                  {blockMassMentions && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px', background: 'rgba(0,0,0,0.03)', borderRadius: '8px', border: '1px solid var(--panel-border)' }}>
+                      <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        Max Mentions Limit:
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="20"
+                        value={maxMentionsLimit}
+                        onChange={(e) => setMaxMentionsLimit(Math.max(1, parseInt(e.target.value) || 1))}
+                        className="form-input"
+                        style={{ width: '80px', padding: '6px 10px', fontSize: '0.85rem' }}
+                      />
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                        (Messages with more tags will be deleted &amp; warned)
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ background: 'rgba(0,0,0,0.02)', padding: '20px', borderRadius: '8px', border: '1px solid var(--panel-border)' }}>

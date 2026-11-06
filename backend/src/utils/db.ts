@@ -46,6 +46,8 @@ export interface AutoModSettings {
   badWordsList: string[];
   blockLinks: boolean;
   blockCaps: boolean;
+  blockMassMentions?: boolean;
+  maxMentionsLimit?: number;
 }
 
 export interface WarningRecord {
@@ -294,7 +296,9 @@ const defaultDb: DatabaseSchema = {
     badWordsEnabled: false,
     badWordsList: [],
     blockLinks: false,
-    blockCaps: false
+    blockCaps: false,
+    blockMassMentions: false,
+    maxMentionsLimit: 3
   },
   warnings: {},
   credentials: {

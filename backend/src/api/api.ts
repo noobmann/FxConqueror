@@ -624,6 +624,162 @@ router.post('/roles/delete', async (req: Request, res: Response) => {
   } catch (err: any) { res.status(500).json({ error: err.message }); }
 });
 
+// --- Mention & Tag Permissions Endpoints ---
+router.get('/guild/roles/mention-permissions', async (req: Request, res: Response) => {
+  const guild = getGuild((req as any).guildId);
+  if (!guild) return res.status(404).json({ error: 'Guild not found' });
+
+  try {
+    const roles = await guild.roles.fetch();
+    const botMember = await guild.members.fetchMe();
+    const botHighestPos = botMember.roles.highest.position;
+    const botCanManageRoles = botMember.permissions.has(PermissionsBitField.Flags.ManageRoles);
+
+    const auditList = roles
+      .filter(r => !r.managed)
+      .map(r => {
+        const isEveryone = r.id === guild.id;
+        const isAdmin = r.permissions.has(PermissionsBitField.Flags.Administrator);
+        const canMentionEveryone = r.permissions.has(PermissionsBitField.Flags.MentionEveryone);
+        const isMentionable = r.mentionable;
+        const isProtected = Boolean(protectedRoleError(r)) || (!isEveryone && r.position >= botHighestPos);
+        const canBotEdit = botCanManageRoles && (isEveryone || (r.position < botHighestPos && !protectedRoleError(r)));
+
+        return {
+          id: r.id,
+          name: r.name,
+          color: r.hexColor,
+          position: r.position,
+          memberCount: isEveryone ? (guild.memberCount || 0) : r.members.size,
+          isEveryone,
+          isAdmin,
+          canMentionEveryone,
+          isMentionable,
+          canBotEdit,
+          isProtected
+        };
+      })
+      .sort((a, b) => b.position - a.position);
+
+    res.json({
+      botCanManageRoles,
+      botHighestPos,
+      roles: auditList
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: `Failed to fetch mention permissions: ${err.message}` });
+  }
+});
+
+router.post('/roles/mention-permissions/toggle-mention-everyone', async (req: Request, res: Response) => {
+  const guild = getGuild((req as any).guildId);
+  if (!guild) return res.status(404).json({ error: 'Guild not found' });
+
+  const { roleId, enabled } = req.body;
+  if (!roleId || typeof enabled !== 'boolean') {
+    return res.status(400).json({ error: 'Invalid parameters: roleId and enabled (boolean) are required' });
+  }
+
+  try {
+    const botMember = await guild.members.fetchMe();
+    if (!botMember.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
+      return res.status(403).json({ error: 'Bot lacks "Manage Roles" permission in Discord server settings.' });
+    }
+
+    const role = await guild.roles.fetch(roleId);
+    if (!role) return res.status(404).json({ error: 'Role not found' });
+
+    const isEveryone = role.id === guild.id;
+    if (!isEveryone && role.position >= botMember.roles.highest.position) {
+      return res.status(403).json({ error: `Cannot modify "${role.name}" because it is equal to or higher than the bot's highest role.` });
+    }
+
+    const currentPerms = new PermissionsBitField(role.permissions);
+    if (enabled) {
+      currentPerms.add(PermissionsBitField.Flags.MentionEveryone);
+    } else {
+      currentPerms.remove(PermissionsBitField.Flags.MentionEveryone);
+    }
+
+    await role.setPermissions(currentPerms);
+    addLog(`[Mention Perms] Changed @everyone & @here tag permission for "${role.name}" to ${enabled ? 'ALLOWED' : 'REVOKED'}.`, enabled ? 'warn' : 'info');
+    res.json({ success: true, roleId: role.id, canMentionEveryone: enabled });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/roles/mention-permissions/toggle-mentionable', async (req: Request, res: Response) => {
+  const guild = getGuild((req as any).guildId);
+  if (!guild) return res.status(404).json({ error: 'Guild not found' });
+
+  const { roleId, mentionable } = req.body;
+  if (!roleId || typeof mentionable !== 'boolean') {
+    return res.status(400).json({ error: 'Invalid parameters: roleId and mentionable (boolean) are required' });
+  }
+
+  try {
+    const botMember = await guild.members.fetchMe();
+    if (!botMember.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
+      return res.status(403).json({ error: 'Bot lacks "Manage Roles" permission in Discord server settings.' });
+    }
+
+    const role = await guild.roles.fetch(roleId);
+    if (!role) return res.status(404).json({ error: 'Role not found' });
+
+    if (role.id === guild.id) {
+      return res.status(400).json({ error: '@everyone role mentionability cannot be changed directly.' });
+    }
+
+    if (role.position >= botMember.roles.highest.position) {
+      return res.status(403).json({ error: `Cannot modify "${role.name}" because it is equal to or higher than the bot's highest role.` });
+    }
+
+    await role.setMentionable(mentionable);
+    addLog(`[Role Mentionable] Set mentionable to ${mentionable ? 'YES' : 'NO'} for role "${role.name}".`, 'info');
+    res.json({ success: true, roleId: role.id, isMentionable: mentionable });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/roles/mention-permissions/lockdown', async (req: Request, res: Response) => {
+  const guild = getGuild((req as any).guildId);
+  if (!guild) return res.status(404).json({ error: 'Guild not found' });
+
+  try {
+    const botMember = await guild.members.fetchMe();
+    if (!botMember.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
+      return res.status(403).json({ error: 'Bot lacks "Manage Roles" permission in Discord server settings.' });
+    }
+
+    const roles = await guild.roles.fetch();
+    const botHighestPos = botMember.roles.highest.position;
+    const modifiedRoles: string[] = [];
+
+    for (const [, role] of roles) {
+      if (role.managed) continue;
+      const isEveryone = role.id === guild.id;
+      if (!isEveryone && role.position >= botHighestPos) continue;
+
+      const isAdmin = role.permissions.has(PermissionsBitField.Flags.Administrator);
+      if (isAdmin) continue; // Keep Admins untouched
+
+      if (role.permissions.has(PermissionsBitField.Flags.MentionEveryone)) {
+        const currentPerms = new PermissionsBitField(role.permissions);
+        currentPerms.remove(PermissionsBitField.Flags.MentionEveryone);
+        await role.setPermissions(currentPerms);
+        modifiedRoles.push(role.name);
+      }
+    }
+
+    addLog(`[Mention Perms Lockdown] Revoked @everyone mention permission from ${modifiedRoles.length} roles: ${modifiedRoles.join(', ')}`, 'warn');
+    res.json({ success: true, modifiedCount: modifiedRoles.length, modifiedRoles });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.post('/ai/role-advice', async (req: Request, res: Response) => {
   const guild = getGuild((req as any).guildId);
   const apiKey = req.body.geminiApiKey || process.env.GEMINI_API_KEY;
@@ -1027,7 +1183,7 @@ router.post('/settings/leveling', (req: Request, res: Response) => {
 });
 
 router.post('/settings/automod', (req: Request, res: Response) => {
-  const { badWordsEnabled, badWordsList, blockLinks, blockCaps } = req.body;
+  const { badWordsEnabled, badWordsList, blockLinks, blockCaps, blockMassMentions, maxMentionsLimit } = req.body;
   if (
     typeof badWordsEnabled !== 'boolean' || 
     !Array.isArray(badWordsList) || 
@@ -1038,7 +1194,14 @@ router.post('/settings/automod', (req: Request, res: Response) => {
   }
 
   const db = getDb();
-  db.autoMod = { badWordsEnabled, badWordsList, blockLinks, blockCaps };
+  db.autoMod = {
+    badWordsEnabled,
+    badWordsList,
+    blockLinks,
+    blockCaps,
+    blockMassMentions: typeof blockMassMentions === 'boolean' ? blockMassMentions : (db.autoMod?.blockMassMentions || false),
+    maxMentionsLimit: typeof maxMentionsLimit === 'number' && maxMentionsLimit >= 1 ? maxMentionsLimit : (db.autoMod?.maxMentionsLimit || 3)
+  };
   saveDb(db);
 
   res.json({ message: 'AutoMod configurations updated!', settings: db });
