@@ -72,7 +72,7 @@ const slashCommands = [
   new SlashCommandBuilder().setName('schedule').setDescription('Schedule a daily IST message').addChannelOption(option => option.setName('channel').setDescription('Target text channel').addChannelTypes(ChannelType.GuildText).setRequired(true)).addStringOption(option => option.setName('time').setDescription('IST time, e.g. 09:30').setRequired(true)).addStringOption(option => option.setName('message').setDescription('Daily message').setRequired(true)),
   new SlashCommandBuilder().setName('warn').setDescription('Warn a member').addUserOption(option => option.setName('user').setDescription('Member to warn').setRequired(true)).addStringOption(option => option.setName('reason').setDescription('Warning reason').setRequired(true)),
   new SlashCommandBuilder().setName('warnings').setDescription('View member warnings').addUserOption(option => option.setName('user').setDescription('Member to check').setRequired(true)),
-  new SlashCommandBuilder().setName('purge').setDescription('Delete recent messages or from a specific message').addIntegerOption(option => option.setName('amount').setDescription('1 to 100 messages').setMinValue(1).setMaxValue(100).setRequired(false)).addStringOption(option => option.setName('from_message').setDescription('Message ID or Discord link to delete from that message to latest').setRequired(false)),
+  new SlashCommandBuilder().setName('purge').setDescription('Delete recent messages or a range of messages').addIntegerOption(option => option.setName('amount').setDescription('1 to 100 messages').setMinValue(1).setMaxValue(100).setRequired(false)).addStringOption(option => option.setName('from_message').setDescription('Start message ID or Discord link (deletes from this message)').setRequired(false)).addStringOption(option => option.setName('to_message').setDescription('Optional end message ID or Discord link (deletes up to this message)').setRequired(false)),
   new SlashCommandBuilder().setName('kick').setDescription('Kick a member').addUserOption(option => option.setName('user').setDescription('Member to kick').setRequired(true)).addStringOption(option => option.setName('reason').setDescription('Reason')),
   new SlashCommandBuilder().setName('filter').setDescription('Toggle AI chat filter on or off directly').addStringOption(option => 
     option.setName('status').setDescription('Set filter to on, off, or leave empty to toggle').setRequired(false).addChoices(
@@ -96,37 +96,79 @@ function hasStaffPermission(interaction: ChatInputCommandInteraction | MessageCo
 }
 
 /**
- * Purges all messages from a target message ID up to the latest message in the channel.
+ * Extracts a message ID from a raw snowflake or Discord message link.
+ */
+function parseMessageReference(input: string, currentChannelId: string): { messageId?: string; error?: string } {
+  const trimmed = input.trim();
+  const linkMatch = trimmed.match(/https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/\d+\/(\d+)\/(\d+)/i);
+  if (linkMatch) {
+    const [, linkChannelId, messageId] = linkMatch;
+    if (linkChannelId !== currentChannelId) {
+      return { error: 'That message link belongs to a different channel.' };
+    }
+    return { messageId };
+  }
+  if (/^\d{17,22}$/.test(trimmed)) {
+    return { messageId: trimmed };
+  }
+  return { error: `Invalid message ID or Discord link: \`${trimmed}\`` };
+}
+
+/**
+ * Purges messages from `targetMessageId` up to `endMessageId` (if provided) or the latest message in the channel.
  */
 export async function purgeFromMessage(
   channel: TextChannel,
   targetMessageId: string,
   triggerMessage?: Message,
-  executor?: { id: string; tag: string }
+  executor?: { id: string; tag: string },
+  endMessageId?: string
 ): Promise<{ success: boolean; deletedCount: number; oldSkippedCount: number; error?: string }> {
   const botMember = channel.guild?.members.me;
   if (!botMember || !botMember.permissionsIn(channel).has(PermissionsBitField.Flags.ManageMessages)) {
     return { success: false, deletedCount: 0, oldSkippedCount: 0, error: 'I need Manage Messages permission to purge messages.' };
   }
 
+  if (!/^\d+$/.test(targetMessageId) || (endMessageId && !/^\d+$/.test(endMessageId))) {
+    return { success: false, deletedCount: 0, oldSkippedCount: 0, error: 'Invalid message ID provided.' };
+  }
+
+  let startId = targetMessageId;
+  let endId = endMessageId;
+  if (endId && BigInt(startId) > BigInt(endId)) {
+    [startId, endId] = [endId, startId];
+  }
+
   try {
     let targetMsg: Message | null = null;
     try {
-      targetMsg = await channel.messages.fetch(targetMessageId);
+      targetMsg = await channel.messages.fetch(startId);
     } catch {
       // Target message may already be deleted, snowflake is still valid for `after` query
+    }
+
+    let endMsg: Message | null = null;
+    if (endId && endId !== startId) {
+      try {
+        endMsg = await channel.messages.fetch(endId);
+      } catch {
+        // End message may already be deleted, snowflake is still valid as upper bound
+      }
     }
 
     const toDeleteMap = new Map<string, Message>();
     if (targetMsg) {
       toDeleteMap.set(targetMsg.id, targetMsg);
     }
+    if (endMsg) {
+      toDeleteMap.set(endMsg.id, endMsg);
+    }
     if (triggerMessage) {
       toDeleteMap.set(triggerMessage.id, triggerMessage);
     }
 
-    let lastId = targetMessageId;
-    let keepFetching = true;
+    let lastId = startId;
+    let keepFetching = !(endId && endId === startId);
     const MAX_PURGE = 500;
 
     while (keepFetching && toDeleteMap.size < MAX_PURGE) {
@@ -146,7 +188,15 @@ export async function purgeFromMessage(
       );
 
       for (const msg of sorted) {
+        if (endId && BigInt(msg.id) > BigInt(endId)) {
+          keepFetching = false;
+          break;
+        }
         toDeleteMap.set(msg.id, msg);
+        if (endId && msg.id === endId) {
+          keepFetching = false;
+          break;
+        }
       }
 
       lastId = sorted[sorted.length - 1].id;
@@ -201,7 +251,8 @@ export async function purgeFromMessage(
 
     const userTag = executor ? executor.tag : 'Staff';
     const userId = executor ? executor.id : 'unknown';
-    addLog(`Purged ${totalDeleted} messages in #${channel.name} (from message ${targetMessageId} to last) by ${userTag}`, 'info');
+    const rangeDesc = endId ? `from message ${startId} to ${endId}` : `from message ${startId} to latest`;
+    addLog(`Purged ${totalDeleted} messages in #${channel.name} (${rangeDesc}) by ${userTag}`, 'info');
 
     const db = getDb();
     if (!db.moderationLogs) db.moderationLogs = [];
@@ -210,7 +261,7 @@ export async function purgeFromMessage(
       userId,
       userTag,
       action: 'purge',
-      reason: `Purged ${totalDeleted} messages from message ${targetMessageId} to latest`,
+      reason: `Purged ${totalDeleted} messages ${rangeDesc}`,
       timestamp: new Date().toLocaleString()
     });
     saveDb(db);
@@ -338,18 +389,38 @@ client.on('interactionCreate', async (interaction) => {
       if (!interaction.channel?.isTextBased() || !('bulkDelete' in interaction.channel)) return void await interaction.reply({ content: 'Use this in a server text channel.', ephemeral: true });
       const amount = interaction.options.getInteger('amount');
       const fromMessage = interaction.options.getString('from_message');
+      const toMessage = interaction.options.getString('to_message');
+
+      if (toMessage && !fromMessage) {
+        return void interaction.reply({ content: 'Please also provide `from_message` when using `to_message`.', ephemeral: true });
+      }
 
       if (fromMessage) {
+        const parsedFrom = parseMessageReference(fromMessage, interaction.channel.id);
+        if (!parsedFrom.messageId) {
+          return void interaction.reply({ content: `❌ ${parsedFrom.error}`, ephemeral: true });
+        }
+
+        let endId: string | undefined;
+        if (toMessage) {
+          const parsedTo = parseMessageReference(toMessage, interaction.channel.id);
+          if (!parsedTo.messageId) {
+            return void interaction.reply({ content: `❌ ${parsedTo.error}`, ephemeral: true });
+          }
+          endId = parsedTo.messageId;
+        }
+
         await interaction.deferReply({ ephemeral: true });
-        const targetId = fromMessage.match(/\d+$/)?.[0] || fromMessage.trim();
-        const result = await purgeFromMessage(interaction.channel as TextChannel, targetId, undefined, {
+        const result = await purgeFromMessage(interaction.channel as TextChannel, parsedFrom.messageId, undefined, {
           id: interaction.user.id,
           tag: interaction.user.tag
-        });
+        }, endId);
         if (!result.success) {
           return void await interaction.editReply({ content: `❌ ${result.error || 'Failed to purge messages.'}` });
         }
-        let replyMsg = `🗑️ Purged **${result.deletedCount}** message(s) from that message to latest.`;
+        let replyMsg = endId
+          ? `🗑️ Purged **${result.deletedCount}** message(s) in the selected range.`
+          : `🗑️ Purged **${result.deletedCount}** message(s) from that message to latest.`;
         if (result.oldSkippedCount > 0) {
           replyMsg += `\n⚠️ *${result.oldSkippedCount} message(s) older than 14 days were skipped (Discord API limitation).*`;
         }
@@ -361,7 +432,7 @@ client.on('interactionCreate', async (interaction) => {
         return void interaction.reply({ content: `Deleted up to ${amount} recent messages.`, ephemeral: true });
       }
 
-      return void interaction.reply({ content: 'Please provide either an `amount` (1-100) or `from_message` (ID/link), or reply to any message with `purge`!', ephemeral: true });
+      return void interaction.reply({ content: 'Please provide an `amount` (1-100), `from_message` (ID/link), or `from_message` + `to_message` range, or reply to any message with `purge`!', ephemeral: true });
     }
     if (interaction.commandName === 'kick' || interaction.commandName === 'ban') {
       if (!admin()) return void await deny();
@@ -859,12 +930,15 @@ client.on('messageCreate', async (message) => {
   // 3b. Purge Commands:
   // - Replying to any message with "purge" or "!purge" deletes from that message to latest
   // - Prefix "!purge <amount>" (e.g. !purge 20)
+  // - Prefix "!purge <from> <to>" or "!purge <from>" (message IDs or Discord links)
   const rawContent = message.content.trim();
   const lowerContent = rawContent.toLowerCase();
   const isPurgeKeyword = /^[!.]?purge(\s+(here|all|this))?$/i.test(lowerContent);
-  const isPurgeAmount = /^!purge\s+(\d+)$/i.exec(rawContent);
+  const isPurgeAmount = /^[!.]purge\s+(\d{1,3})$/i.exec(rawContent);
+  const isPurgeRange = /^[!.]purge\s+(\S+)\s+(\S+)$/i.exec(rawContent);
+  const isPurgeSingleRef = !isPurgeAmount ? /^[!.]purge\s+(https?:\/\/\S+|\d{17,22})$/i.exec(rawContent) : null;
 
-  if (isPurgeKeyword || isPurgeAmount) {
+  if (isPurgeKeyword || isPurgeAmount || isPurgeRange || isPurgeSingleRef) {
     const hasPermission = Boolean(
       member?.permissions.has(PermissionsBitField.Flags.ManageMessages) ||
       member?.permissions.has(PermissionsBitField.Flags.Administrator)
@@ -946,11 +1020,64 @@ client.on('messageCreate', async (message) => {
       return;
     }
 
+    // Case 2b: Prefix command "!purge <from> <to>" or "!purge <from>" (IDs or links)
+    if (isPurgeRange || isPurgeSingleRef) {
+      const fromInput = isPurgeRange ? isPurgeRange[1] : isPurgeSingleRef![1];
+      const toInput = isPurgeRange ? isPurgeRange[2] : undefined;
+
+      const parsedFrom = parseMessageReference(fromInput, textChannel.id);
+      if (!parsedFrom.messageId) {
+        try {
+          const errMsg = await textChannel.send(`❌ ${parsedFrom.error}`);
+          setTimeout(() => errMsg.delete().catch(() => {}), 5000);
+        } catch {}
+        return;
+      }
+
+      let endId: string | undefined;
+      if (toInput) {
+        const parsedTo = parseMessageReference(toInput, textChannel.id);
+        if (!parsedTo.messageId) {
+          try {
+            const errMsg = await textChannel.send(`❌ ${parsedTo.error}`);
+            setTimeout(() => errMsg.delete().catch(() => {}), 5000);
+          } catch {}
+          return;
+        }
+        endId = parsedTo.messageId;
+      }
+
+      const result = await purgeFromMessage(textChannel, parsedFrom.messageId, message, {
+        id: message.author.id,
+        tag: message.author.tag
+      }, endId);
+
+      if (!result.success && result.error) {
+        try {
+          const errMsg = await textChannel.send(`❌ ${result.error}`);
+          setTimeout(() => errMsg.delete().catch(() => {}), 5000);
+        } catch {}
+        return;
+      }
+
+      let confirmText = endId
+        ? `🗑️ Purged **${result.deletedCount}** message(s) in the selected range.`
+        : `🗑️ Purged **${result.deletedCount}** message(s) from that message to latest.`;
+      if (result.oldSkippedCount > 0) {
+        confirmText += `\n⚠️ *${result.oldSkippedCount} message(s) older than 14 days were skipped (Discord API limitation).*`;
+      }
+      try {
+        const confirmMsg = await textChannel.send(confirmText);
+        setTimeout(() => confirmMsg.delete().catch(() => {}), 4000);
+      } catch {}
+      return;
+    }
+
     // Case 3: Staff typed "!purge" without replying to any message
     if (isPurgeKeyword && !message.reference?.messageId) {
       if (rawContent.startsWith('!') || rawContent.startsWith('.')) {
         try {
-          const tipMsg = await message.reply('💡 **Purge Tip:** Reply to a message with `purge` to delete from that message to latest, or type `!purge <number>` (e.g. `!purge 20`).');
+          const tipMsg = await message.reply('💡 **Purge Tip:** Reply to a message with `purge` to delete from that message to latest, type `!purge <number>` (e.g. `!purge 20`), or `!purge <from_id/link> <to_id/link>` for a range.');
           setTimeout(() => {
             tipMsg.delete().catch(() => {});
             message.delete().catch(() => {});
