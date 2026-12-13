@@ -72,7 +72,7 @@ const slashCommands = [
   new SlashCommandBuilder().setName('schedule').setDescription('Schedule a daily IST message').addChannelOption(option => option.setName('channel').setDescription('Target text channel').addChannelTypes(ChannelType.GuildText).setRequired(true)).addStringOption(option => option.setName('time').setDescription('IST time, e.g. 09:30').setRequired(true)).addStringOption(option => option.setName('message').setDescription('Daily message').setRequired(true)),
   new SlashCommandBuilder().setName('warn').setDescription('Warn a member').addUserOption(option => option.setName('user').setDescription('Member to warn').setRequired(true)).addStringOption(option => option.setName('reason').setDescription('Warning reason').setRequired(true)),
   new SlashCommandBuilder().setName('warnings').setDescription('View member warnings').addUserOption(option => option.setName('user').setDescription('Member to check').setRequired(true)),
-  new SlashCommandBuilder().setName('purge').setDescription('Delete recent messages or a range of messages').addIntegerOption(option => option.setName('amount').setDescription('1 to 100 messages').setMinValue(1).setMaxValue(100).setRequired(false)).addStringOption(option => option.setName('from_message').setDescription('Start message ID or Discord link (deletes from this message)').setRequired(false)).addStringOption(option => option.setName('to_message').setDescription('Optional end message ID or Discord link (deletes up to this message)').setRequired(false)),
+  new SlashCommandBuilder().setName('purge').setDescription('Delete recent messages or a range of messages').addIntegerOption(option => option.setName('amount').setDescription('1 to 100 messages').setMinValue(1).setMaxValue(100).setRequired(false)).addStringOption(option => option.setName('from_message').setDescription('Start message ID or Discord link (deletes from this message)').setRequired(false)).addStringOption(option => option.setName('to_message').setDescription('Optional end message ID or Discord link (deletes up to this message)').setRequired(false)).addChannelOption(option => option.setName('channel').setDescription('Target channel (defaults to current channel or link channel)').addChannelTypes(ChannelType.GuildText).setRequired(false)),
   new SlashCommandBuilder().setName('kick').setDescription('Kick a member').addUserOption(option => option.setName('user').setDescription('Member to kick').setRequired(true)).addStringOption(option => option.setName('reason').setDescription('Reason')),
   new SlashCommandBuilder().setName('filter').setDescription('Toggle AI chat filter on or off directly').addStringOption(option => 
     option.setName('status').setDescription('Set filter to on, off, or leave empty to toggle').setRequired(false).addChoices(
@@ -96,17 +96,17 @@ function hasStaffPermission(interaction: ChatInputCommandInteraction | MessageCo
 }
 
 /**
- * Extracts a message ID from a raw snowflake or Discord message link.
+ * Extracts a message ID (and channel ID for links) from a raw snowflake or Discord message link.
  */
-function parseMessageReference(input: string, currentChannelId: string): { messageId?: string; error?: string } {
+function parseMessageReference(input: string, expectedChannelId?: string): { messageId?: string; channelId?: string; error?: string } {
   const trimmed = input.trim();
   const linkMatch = trimmed.match(/https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/\d+\/(\d+)\/(\d+)/i);
   if (linkMatch) {
     const [, linkChannelId, messageId] = linkMatch;
-    if (linkChannelId !== currentChannelId) {
-      return { error: 'That message link belongs to a different channel.' };
+    if (expectedChannelId && linkChannelId !== expectedChannelId) {
+      return { error: `That message link belongs to <#${linkChannelId}>, not <#${expectedChannelId}>.` };
     }
-    return { messageId };
+    return { messageId, channelId: linkChannelId };
   }
   if (/^\d{17,22}$/.test(trimmed)) {
     return { messageId: trimmed };
@@ -386,24 +386,37 @@ client.on('interactionCreate', async (interaction) => {
     }
     if (interaction.commandName === 'purge') {
       if (!staff()) return void await deny();
-      if (!interaction.channel?.isTextBased() || !('bulkDelete' in interaction.channel)) return void await interaction.reply({ content: 'Use this in a server text channel.', ephemeral: true });
       const amount = interaction.options.getInteger('amount');
       const fromMessage = interaction.options.getString('from_message');
       const toMessage = interaction.options.getString('to_message');
+      const explicitChannel = interaction.options.getChannel('channel');
 
       if (toMessage && !fromMessage) {
         return void interaction.reply({ content: 'Please also provide `from_message` when using `to_message`.', ephemeral: true });
       }
 
       if (fromMessage) {
-        const parsedFrom = parseMessageReference(fromMessage, interaction.channel.id);
+        const parsedFrom = parseMessageReference(fromMessage, explicitChannel?.id);
         if (!parsedFrom.messageId) {
           return void interaction.reply({ content: `❌ ${parsedFrom.error}`, ephemeral: true });
         }
 
+        let targetChannel: any = explicitChannel || interaction.channel;
+        if (!explicitChannel && parsedFrom.channelId && parsedFrom.channelId !== interaction.channel?.id) {
+          try {
+            targetChannel = await interaction.guild?.channels.fetch(parsedFrom.channelId);
+          } catch {
+            targetChannel = null;
+          }
+        }
+
+        if (!targetChannel?.isTextBased() || !('bulkDelete' in targetChannel)) {
+          return void interaction.reply({ content: 'Target channel must be a server text channel.', ephemeral: true });
+        }
+
         let endId: string | undefined;
         if (toMessage) {
-          const parsedTo = parseMessageReference(toMessage, interaction.channel.id);
+          const parsedTo = parseMessageReference(toMessage, targetChannel.id);
           if (!parsedTo.messageId) {
             return void interaction.reply({ content: `❌ ${parsedTo.error}`, ephemeral: true });
           }
@@ -411,25 +424,32 @@ client.on('interactionCreate', async (interaction) => {
         }
 
         await interaction.deferReply({ ephemeral: true });
-        const result = await purgeFromMessage(interaction.channel as TextChannel, parsedFrom.messageId, undefined, {
+        const result = await purgeFromMessage(targetChannel as TextChannel, parsedFrom.messageId, undefined, {
           id: interaction.user.id,
           tag: interaction.user.tag
         }, endId);
         if (!result.success) {
           return void await interaction.editReply({ content: `❌ ${result.error || 'Failed to purge messages.'}` });
         }
+        const channelSuffix = targetChannel.id !== interaction.channel?.id ? ` in <#${targetChannel.id}>` : '';
         let replyMsg = endId
-          ? `🗑️ Purged **${result.deletedCount}** message(s) in the selected range.`
-          : `🗑️ Purged **${result.deletedCount}** message(s) from that message to latest.`;
+          ? `🗑️ Purged **${result.deletedCount}** message(s) in the selected range${channelSuffix}.`
+          : `🗑️ Purged **${result.deletedCount}** message(s) from that message to latest${channelSuffix}.`;
         if (result.oldSkippedCount > 0) {
           replyMsg += `\n⚠️ *${result.oldSkippedCount} message(s) older than 14 days were skipped (Discord API limitation).*`;
         }
         return void await interaction.editReply({ content: replyMsg });
       }
 
+      const targetChannel = (explicitChannel || interaction.channel) as TextChannel | null;
+      if (!targetChannel?.isTextBased() || !('bulkDelete' in targetChannel)) {
+        return void await interaction.reply({ content: 'Use this in (or select) a server text channel.', ephemeral: true });
+      }
+
       if (amount) {
-        await (interaction.channel as TextChannel).bulkDelete(amount, true);
-        return void interaction.reply({ content: `Deleted up to ${amount} recent messages.`, ephemeral: true });
+        await targetChannel.bulkDelete(amount, true);
+        const channelSuffix = targetChannel.id !== interaction.channel?.id ? ` in <#${targetChannel.id}>` : '';
+        return void interaction.reply({ content: `Deleted up to ${amount} recent messages${channelSuffix}.`, ephemeral: true });
       }
 
       return void interaction.reply({ content: 'Please provide an `amount` (1-100), `from_message` (ID/link), or `from_message` + `to_message` range, or reply to any message with `purge`!', ephemeral: true });
@@ -1025,7 +1045,7 @@ client.on('messageCreate', async (message) => {
       const fromInput = isPurgeRange ? isPurgeRange[1] : isPurgeSingleRef![1];
       const toInput = isPurgeRange ? isPurgeRange[2] : undefined;
 
-      const parsedFrom = parseMessageReference(fromInput, textChannel.id);
+      const parsedFrom = parseMessageReference(fromInput);
       if (!parsedFrom.messageId) {
         try {
           const errMsg = await textChannel.send(`❌ ${parsedFrom.error}`);
@@ -1034,9 +1054,27 @@ client.on('messageCreate', async (message) => {
         return;
       }
 
+      let targetChannel: TextChannel | null = textChannel;
+      if (parsedFrom.channelId && parsedFrom.channelId !== textChannel.id) {
+        try {
+          const fetchedCh = await message.guild?.channels.fetch(parsedFrom.channelId);
+          targetChannel = fetchedCh?.isTextBased() && 'bulkDelete' in fetchedCh ? (fetchedCh as TextChannel) : null;
+        } catch {
+          targetChannel = null;
+        }
+      }
+
+      if (!targetChannel) {
+        try {
+          const errMsg = await textChannel.send('❌ Target channel not found or is not a text channel.');
+          setTimeout(() => errMsg.delete().catch(() => {}), 5000);
+        } catch {}
+        return;
+      }
+
       let endId: string | undefined;
       if (toInput) {
-        const parsedTo = parseMessageReference(toInput, textChannel.id);
+        const parsedTo = parseMessageReference(toInput, targetChannel.id);
         if (!parsedTo.messageId) {
           try {
             const errMsg = await textChannel.send(`❌ ${parsedTo.error}`);
@@ -1047,10 +1085,17 @@ client.on('messageCreate', async (message) => {
         endId = parsedTo.messageId;
       }
 
-      const result = await purgeFromMessage(textChannel, parsedFrom.messageId, message, {
-        id: message.author.id,
-        tag: message.author.tag
-      }, endId);
+      const isSameChannel = targetChannel.id === textChannel.id;
+      const result = await purgeFromMessage(
+        targetChannel,
+        parsedFrom.messageId,
+        isSameChannel ? message : undefined,
+        {
+          id: message.author.id,
+          tag: message.author.tag
+        },
+        endId
+      );
 
       if (!result.success && result.error) {
         try {
